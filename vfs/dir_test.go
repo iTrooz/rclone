@@ -5,16 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -901,4 +906,772 @@ func TestDirRenameParentEntries(t *testing.T) {
 	<-done
 
 	assert.Equal(t, before, slices.Sorted(maps.Keys(root.items)))
+}
+
+// directPathFs wraps an Fs, optionally advertising fs.Features.DirectPathLookup and
+// denying listings, to exercise path lookup without ancestor listings.
+type directPathFs struct {
+	fs.Fs
+	features *fs.Features
+
+	mu       sync.Mutex
+	denied   map[string]bool
+	listCall map[string]int
+	lists    map[string]fs.DirEntries
+	objects  map[string]fs.Object
+}
+
+// newDirectPathFs wraps f, advertising DirectPathLookup if requested
+func newDirectPathFs(f fs.Fs, directPath bool) *directPathFs {
+	features := *f.Features()
+	features.DirectPathLookup = directPath
+	return &directPathFs{
+		Fs:       f,
+		features: &features,
+		denied:   make(map[string]bool),
+		listCall: make(map[string]int),
+		lists:    make(map[string]fs.DirEntries),
+		objects:  make(map[string]fs.Object),
+	}
+}
+
+// Features returns the wrapped features
+func (f *directPathFs) Features() *fs.Features {
+	return f.features
+}
+
+// deny makes List fail for the given directories
+func (f *directPathFs) deny(dirs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, dir := range dirs {
+		f.denied[dir] = true
+	}
+}
+
+// allow makes List work again for every directory
+func (f *directPathFs) allow() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.denied = make(map[string]bool)
+}
+
+// setList overrides the listing for dir; nil represents an empty listing.
+func (f *directPathFs) setList(dir string, entries fs.DirEntries) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lists[dir] = entries
+}
+
+// setObject overrides the object lookup; nil represents ErrorIsDir.
+func (f *directPathFs) setObject(remote string, o fs.Object) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.objects[remote] = o
+}
+
+// calls returns the number of List calls made for dir
+func (f *directPathFs) calls(dir string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCall[dir]
+}
+
+// TestVFSStatDirectPathLinksDirCollision checks link precedence for both directory proofs.
+func TestVFSStatDirectPathLinksDirCollision(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name     string
+		child    bool
+		wantFile bool
+	}{
+		{name: "object lookup"},
+		{name: "listing proof", child: true, wantFile: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newDirectPathMemory(t)
+			writeDirectPathObject(t, f, "a/b/c/d/e"+fs.LinkSuffix, "target")
+			if test.child {
+				writeDirectPathObject(t, f, "a/b/c/d/e/child", "x")
+			}
+			f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+			f.setObject("a/b/c/d/e", nil)
+
+			opt := vfscommon.Opt
+			opt.Links = true
+			vfs := newDirectPathVFS(t, ctx, f, &opt)
+
+			node, err := vfs.Stat("a/b/c/d/e")
+			require.NoError(t, err)
+			if test.wantFile {
+				file, ok := node.(*File)
+				require.True(t, ok, "expected the link to win over ErrorIsDir")
+				assert.True(t, file.IsSymlink())
+			} else {
+				assert.True(t, node.IsDir(), "expected ErrorIsDir to win over the link")
+			}
+		})
+	}
+}
+
+// TestVFSStatDirectPathSyntheticNotVirtual checks made up ancestors are not
+// virtual entries, so forgetting the cache drops them.
+func TestVFSStatDirectPathSyntheticNotVirtual(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	f.deny("", "a", "a/b")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	_, err := vfs.Stat("a/b/c/d/absent")
+	require.ErrorIs(t, err, ENOENT)
+	assert.False(t, vfs.root.hasVirtual())
+	require.NotNil(t, vfs.root.cachedDir("a/b/c/d"))
+
+	// A repeat lookup uses the cached hints and still walks for
+	// normalization, rather than treating them as proven.
+	calls := f.calls("")
+	_, err = vfs.Stat("a/b/c/d/absent")
+	require.ErrorIs(t, err, ENOENT)
+	assert.Equal(t, calls+1, f.calls(""), "repeat lookup skipped the normalization walk")
+
+	assert.False(t, vfs.root.ForgetAll())
+	assert.Nil(t, vfs.root.cachedDir("a"))
+}
+
+// TestVFSStatDirectPathSyntheticPending checks a pending upload keeps its
+// made up ancestors and itself alive when the cache is forgotten.
+func TestVFSStatDirectPathSyntheticPending(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	writeDirectPathObject(t, f, "a/b/c/d/e/child", "x")
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	fd, err := vfs.Create("a/b/c/d/e/pending")
+	require.NoError(t, err)
+	_, err = fd.Write([]byte("pending"))
+	require.NoError(t, err)
+	assert.True(t, vfs.root.hasVirtual())
+
+	require.True(t, vfs.root.ForgetAll())
+	node, err := vfs.Stat("a/b/c/d/e/pending")
+	require.NoError(t, err)
+	assert.True(t, node.IsFile())
+	require.NoError(t, fd.Close())
+}
+
+// newDirectPathRun returns a wrapped test Fs for the DirectPathLookup tests
+//
+// It skips backends which can't look up a path without listing ancestors.
+func newDirectPathRun(t *testing.T, directPath bool) *directPathFs {
+	t.Helper()
+	r := fstest.NewRun(t)
+	features := r.Fremote.Features()
+	if !features.IsLocal && !features.DirectPathLookup {
+		t.Skipf("skipping: %v can't look up paths without listing ancestors", r.Fremote)
+	}
+	return newDirectPathFs(r.Fremote, directPath)
+}
+
+// List denies the configured directories and delegates the rest
+func (f *directPathFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	f.mu.Lock()
+	f.listCall[dir]++
+	deny := f.denied[dir]
+	entries, overridden := f.lists[dir]
+	f.mu.Unlock()
+	if deny {
+		return nil, fs.ErrorPermissionDenied
+	}
+	if overridden {
+		return entries, nil
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+// NewObject uses an override if there is one and delegates the rest
+func (f *directPathFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	f.mu.Lock()
+	o, overridden := f.objects[remote]
+	f.mu.Unlock()
+	if overridden {
+		if o == nil {
+			return nil, fs.ErrorIsDir
+		}
+		return o, nil
+	}
+	return f.Fs.NewObject(ctx, remote)
+}
+
+// newDirectPathVFS registers cleanup for a direct-path test VFS.
+func newDirectPathVFS(t *testing.T, ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
+	t.Helper()
+	vfs := New(ctx, f, opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	return vfs
+}
+
+// writeDirectPathObject seeds a remote independently of the VFS.
+func writeDirectPathObject(t *testing.T, f fs.Fs, remote, contents string) {
+	t.Helper()
+	_, err := operations.Rcat(context.Background(), f, remote, io.NopCloser(strings.NewReader(contents)), t1, nil)
+	require.NoError(t, err)
+}
+
+// writeDirectPathObjects creates a directory with two files and a subdirectory.
+func writeDirectPathObjects(t *testing.T, f fs.Fs) {
+	t.Helper()
+	writeDirectPathObject(t, f, "a/b/c/d/deep", "deep contents")
+	writeDirectPathObject(t, f, "a/b/c/d/f", "sibling")
+	writeDirectPathObject(t, f, "a/b/c/d/e/child", "child contents")
+}
+
+// TestVFSStatDirectPathAncestors checks that only the immediate parent is
+// listed and that its cache is reused for siblings.
+func TestVFSStatDirectPathAncestors(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathRun(t, true)
+	writeDirectPathObjects(t, f)
+	f.deny("", "a", "a/b", "a/b/c")
+
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	node, err := vfs.Stat("a/b/c/d/deep")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+	assert.Equal(t, "deep", node.Name())
+
+	// Only a/b/c/d was listed, never its ancestors
+	for _, ancestor := range []string{"", "a", "a/b", "a/b/c"} {
+		assert.Zero(t, f.calls(ancestor), "listed %q", ancestor)
+	}
+	assert.Equal(t, 1, f.calls("a/b/c/d"))
+
+	// The parent cache is reused for a sibling
+	node, err = vfs.Stat("a/b/c/d/f")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+	assert.Equal(t, 1, f.calls("a/b/c/d"))
+
+	// The file can be read
+	fd, err := vfs.Open("a/b/c/d/deep")
+	require.NoError(t, err)
+	data, err := io.ReadAll(fd)
+	require.NoError(t, err)
+	require.NoError(t, fd.Close())
+	assert.Equal(t, "deep contents", string(data))
+
+	// The unreadable root doesn't expose the made up ancestors
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	_, err = root.ReadDirAll()
+	require.ErrorIs(t, err, fs.ErrorPermissionDenied)
+
+	// Once it can be read the synthetic nodes are replaced by real entries
+	f.allow()
+	entries, err := root.ReadDirAll()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "a", entries[0].Name())
+	assert.True(t, entries[0].IsDir())
+
+	node, err = vfs.Stat("a/b/c/d/deep")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+}
+
+// TestVFSStatDirectPathDeniedParent checks lookup of the target itself when
+// its parent and ancestors can't be listed.
+func TestVFSStatDirectPathDeniedParent(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathRun(t, true)
+	writeDirectPathObjects(t, f)
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d", "a/b/c/d/f")
+
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	// A directory is proved by listing the target itself
+	node, err := vfs.Stat("a/b/c/d/e")
+	require.NoError(t, err)
+	require.True(t, node.IsDir())
+	assert.Equal(t, 1, f.calls("a/b/c/d/e"))
+
+	// Its listing was cached, so reading it doesn't list it again
+	entries, err := node.(*Dir).ReadDirAll()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "child", entries[0].Name())
+	assert.Equal(t, 1, f.calls("a/b/c/d/e"))
+
+	// A file is proved by an object lookup even when listing it is denied
+	node, err = vfs.Stat("a/b/c/d/f")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+	fd, err := vfs.Open("a/b/c/d/f")
+	require.NoError(t, err)
+	data, err := io.ReadAll(fd)
+	require.NoError(t, err)
+	require.NoError(t, fd.Close())
+	assert.Equal(t, "sibling", string(data))
+
+	// An empty listing doesn't prove the target exists; the denied parent
+	// can't be distinguished from a missing entry.
+	f.setList("a/b/c/d/Missing", nil)
+	_, err = vfs.Stat("a/b/c/d/Missing")
+	require.ErrorIs(t, err, fs.ErrorPermissionDenied)
+}
+
+// TestVFSStatDirectPathFilters checks that entries looked up directly are
+// still subject to the filters.
+func TestVFSStatDirectPathFilters(t *testing.T) {
+	ctx, fi := filter.AddConfig(context.Background())
+	require.NoError(t, fi.Add(false, "/a/b/c/d/f"))
+
+	f := newDirectPathRun(t, true)
+	writeDirectPathObjects(t, f)
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	_, err := vfs.Stat("a/b/c/d/f")
+	require.ErrorIs(t, err, ENOENT)
+
+	node, err := vfs.Stat("a/b/c/d/e")
+	require.NoError(t, err)
+	require.True(t, node.IsDir())
+}
+
+// TestVFSStatDirectPathUnprovenAncestors checks that made up ancestors of a
+// missing target are not shown in a later listing.
+func TestVFSStatDirectPathUnprovenAncestors(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathRun(t, true)
+	// Object stores can't have empty directories, which makes the VFS keep
+	// added directories which a listing doesn't show.
+	f.features.CanHaveEmptyDirectories = false
+	writeDirectPathObject(t, f, "real/thing", "contents")
+
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	_, err := vfs.Stat("missing/a/b/c")
+	require.ErrorIs(t, err, ENOENT)
+
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	entries, err := root.ReadDirAll()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "real", entries[0].Name())
+
+	_, err = vfs.Stat("missing")
+	require.ErrorIs(t, err, ENOENT)
+
+	// A current listing is authoritative about absence
+	_, err = vfs.Stat("missing/a/b")
+	require.ErrorIs(t, err, ENOENT)
+	assert.Equal(t, 1, f.calls(""))
+	assert.Nil(t, root.cachedDir("missing"))
+}
+
+// TestVFSStatDirectPathCollision checks that an object wins over a
+// directory with the same name, as it does in a listing.
+func TestVFSStatDirectPathCollision(t *testing.T) {
+	newFs := func(t *testing.T) *directPathFs {
+		t.Helper()
+		f := newDirectPathRun(t, true)
+		o := object.NewMemoryObject("x", t1, []byte("object"))
+		child := object.NewMemoryObject("x/child", t1, []byte("child"))
+		f.setList("", fs.DirEntries{fs.NewDir("x", t1), o})
+		f.setList("x", fs.DirEntries{child})
+		f.setObject("x", o)
+		f.setObject("x/child", child)
+		return f
+	}
+
+	for _, denied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent_denied=%t", denied), func(t *testing.T) {
+			f := newFs(t)
+			if denied {
+				f.deny("")
+			}
+			vfs := newDirectPathVFS(t, context.Background(), f, nil)
+			node, err := vfs.Stat("x")
+			require.NoError(t, err)
+			require.True(t, node.IsFile())
+
+			_, err = vfs.Stat("x/child")
+			require.ErrorIs(t, err, ENOENT)
+		})
+	}
+}
+
+// TestVFSStatDirectPathStaleAncestor checks that an expired ancestor cache
+// isn't refreshed by listing the ancestor.
+func TestVFSStatDirectPathStaleAncestor(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathRun(t, true)
+	writeDirectPathObjects(t, f)
+
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	// Read "a" so it has a cached listing
+	node, err := vfs.Stat("a/b")
+	require.NoError(t, err)
+	require.True(t, node.IsDir())
+	require.Equal(t, 1, f.calls("a"))
+
+	// Add a path under "a" which the cached listing doesn't have
+	writeDirectPathObject(t, f, "a/new/x/y", "new")
+	callsBefore := f.calls("a")
+
+	// Expire "a"'s listing
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	a := root.cachedDir("a")
+	require.NotNil(t, a)
+	a.mu.Lock()
+	a.read = time.Now().Add(-2 * time.Duration(vfs.Opt.DirCacheTime))
+	a.mu.Unlock()
+
+	node, err = vfs.Stat("a/new/x/y")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+
+	// Only the immediate parent was listed
+	assert.Equal(t, callsBefore, f.calls("a"))
+	assert.Equal(t, 0, f.calls("a/new"))
+	assert.Equal(t, 1, f.calls("a/new/x"))
+}
+
+// TestVFSStatDirectPathVirtual checks cached virtual entries are used when
+// the parent can't be listed.
+func TestVFSStatDirectPathVirtual(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathRun(t, true)
+	writeDirectPathObjects(t, f)
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	node, err := vfs.Stat("a/b/c/d")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+
+	dir.AddVirtual("pending", 123, false)
+	// Force the next lookup to try listing the denied parent
+	dir.mu.Lock()
+	dir.read = time.Time{}
+	dir.mu.Unlock()
+	calls := f.calls("a/b/c/d")
+
+	node, err = vfs.Stat("a/b/c/d/pending")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+	assert.Equal(t, int64(123), node.Size())
+	assert.Equal(t, calls+1, f.calls("a/b/c/d"))
+	assert.Equal(t, 0, f.calls("a/b/c/d/pending"))
+}
+
+// TestVFSStatDirectPathAncestorFilter checks an excluded ancestor is not
+// found and is never listed.
+func TestVFSStatDirectPathAncestorFilter(t *testing.T) {
+	f := newDirectPathRun(t, true)
+	writeDirectPathObjects(t, f)
+
+	ctx, fi := filter.AddConfig(context.Background())
+	require.NoError(t, fi.Add(false, "/a/"))
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	_, err := vfs.Stat("a/b/c/d/deep")
+	require.ErrorIs(t, err, ENOENT)
+	assert.Equal(t, 0, f.calls("a"))
+}
+
+// newDirectPathMemory returns a wrapped in-memory Fs for the direct path
+// tests, with a name unique to the test.
+func newDirectPathMemory(t *testing.T) *directPathFs {
+	t.Helper()
+	name := strings.NewReplacer("/", "-", "_", "-").Replace(t.Name())
+	f, err := fs.NewFs(context.Background(), ":memory:"+name)
+	require.NoError(t, err)
+	return newDirectPathFs(f, true)
+}
+
+// TestVFSStatDirectPathNormalization checks that a cached ancestor is still
+// found with the same case and unicode normalization rules as a listing.
+func TestVFSStatDirectPathNormalization(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name    string
+		created string
+		looked  string
+		caseIns bool
+	}{
+		{"unicode", "caf\u00e9/file", "cafe\u0301/file", false},
+		{"unicode-reverse", "cafe\u0301/file", "caf\u00e9/file", false},
+		{"case", "Dir/file", "dir/file", true},
+		{"case-upper", "dir/file", "DIR/file", true},
+	}
+	for _, test := range tests {
+		for _, warm := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/warm=%v", test.name, warm), func(t *testing.T) {
+				f := newDirectPathMemory(t)
+				writeDirectPathObject(t, f, test.created, "x")
+
+				opt := vfscommon.Opt
+				opt.CaseInsensitive = test.caseIns
+				vfs := newDirectPathVFS(t, ctx, f, &opt)
+
+				if warm {
+					_, err := vfs.ReadDir("")
+					require.NoError(t, err)
+				}
+				node, err := vfs.Stat(test.looked)
+				require.NoError(t, err)
+				require.True(t, node.IsFile())
+			})
+		}
+	}
+}
+
+// TestVFSStatDirectPathGhostAncestor checks that a failed lookup doesn't
+// leave a made up ancestor which later looks like a real directory.
+func TestVFSStatDirectPathGhostAncestor(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	f.deny("")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	_, err := vfs.Stat("ghost/x")
+	require.Error(t, err)
+
+	_, err = vfs.Stat("ghost")
+	require.Error(t, err, "made up ancestor reported as existing")
+
+	// Once the remote can be read and the directory really exists it is
+	// found normally.
+	f.allow()
+	writeDirectPathObject(t, f, "ghost/file", "x")
+	node, err := vfs.Stat("ghost")
+	require.NoError(t, err)
+	require.True(t, node.IsDir())
+}
+
+// TestVFSStatDirectPathNodeIdentity checks that a probe reuses a cached file
+// node instead of replacing it and changing its inode.
+func TestVFSStatDirectPathNodeIdentity(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	writeDirectPathObject(t, f, "a/b/c/d/f", "x")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	first, err := vfs.Stat("a/b/c/d/f")
+	require.NoError(t, err)
+
+	d := vfs.root.cachedDir("a/b/c/d")
+	require.NotNil(t, d)
+	d.mu.Lock()
+	d.read = time.Time{}
+	d.mu.Unlock()
+	f.deny("a/b/c/d")
+
+	second, err := vfs.Stat("a/b/c/d/f")
+	require.NoError(t, err)
+	assert.Same(t, first.(*File), second.(*File), "probe replaced the cached file node")
+	assert.Equal(t, first.Inode(), second.Inode())
+}
+
+// TestVFSStatDirectPathProbeFilteredDir checks that a directory whose
+// children are all excluded is still found, but the children stay hidden.
+func TestVFSStatDirectPathProbeFilteredDir(t *testing.T) {
+	ctx, fi := filter.AddConfig(context.Background())
+	require.NoError(t, fi.Add(false, "/a/b/c/d/e/child"))
+	f := newDirectPathMemory(t)
+	writeDirectPathObject(t, f, "a/b/c/d/e/child", "x")
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	node, err := vfs.Stat("a/b/c/d/e")
+	require.NoError(t, err)
+	require.True(t, node.IsDir())
+	assert.Equal(t, 1, f.calls("a/b/c/d/e"), "probing should list the target once")
+
+	entries, err := node.(*Dir).ReadDirAll()
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+// TestVFSStatDirectPathAbsentPrefix checks that a successful empty listing
+// doesn't prove a directory exists, even if empty directories are allowed.
+func TestVFSStatDirectPathAbsentPrefix(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	// Object stores can have empty directories, but an empty listing of a
+	// nonexistent prefix is indistinguishable from one.
+	f.features.CanHaveEmptyDirectories = true
+	f.setList("a/b/c/d/marker", nil)
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+
+	_, err := vfs.Stat("a/b/c/d/marker")
+	require.Error(t, err, "an empty listing must not prove a directory exists")
+}
+
+// TestVFSStatDirectPathLinks checks that a link behind a denied parent is
+// found through its link suffix.
+func TestVFSStatDirectPathLinks(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	writeDirectPathObject(t, f, "a/b/c/d/link"+fs.LinkSuffix, "target")
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+
+	opt := vfscommon.Opt
+	opt.Links = true
+	vfs := newDirectPathVFS(t, ctx, f, &opt)
+
+	node, err := vfs.Stat("a/b/c/d/link")
+	require.NoError(t, err)
+	file, ok := node.(*File)
+	require.True(t, ok)
+	assert.True(t, file.IsSymlink())
+}
+
+// TestVFSStatDirectPathSyntheticAdd checks that a made up directory can't
+// overwrite an entry which appeared in the meantime, such as a pending
+// upload.
+func TestVFSStatDirectPathSyntheticAdd(t *testing.T) {
+	f := newDirectPathMemory(t)
+	vfs := newDirectPathVFS(t, context.Background(), f, nil)
+
+	dir := vfs.root
+	dir.AddVirtual("pending", 123, false)
+	dir.mu.RLock()
+	pending := dir.items["pending"]
+	dir.mu.RUnlock()
+	require.NotNil(t, pending)
+
+	child := newDir(vfs, f, dir, fs.NewDir("pending", time.Time{}))
+	child.synthetic = true
+	node := dir.addSyntheticDir(child)
+	assert.Same(t, pending, node)
+
+	dir.mu.RLock()
+	assert.Same(t, pending, dir.items["pending"])
+	dir.mu.RUnlock()
+}
+
+// TestVFSStatDirectPathProbedDirNotVirtual checks that an observed directory
+// isn't kept as an empty directory marker after it disappears from a real
+// listing, while genuine virtual directories still are.
+func TestVFSStatDirectPathProbedDirNotVirtual(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	require.False(t, f.Features().CanHaveEmptyDirectories)
+	writeDirectPathObject(t, f, "a/b/c/d/e/child", "x")
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	node, err := vfs.Stat("a/b/c/d/e")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+	parent := dir.parent
+
+	// A directory created locally is still a virtual empty directory.
+	parent.AddVirtual("empty-marker", 0, true)
+
+	// The probed directory disappears from the remote.
+	child, err := f.NewObject(ctx, "a/b/c/d/e/child")
+	require.NoError(t, err)
+	require.NoError(t, operations.DeleteFile(ctx, child))
+	f.allow()
+
+	entries, err := parent.ReadDirAll()
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	assert.NotContains(t, names, "e")
+	assert.Contains(t, names, "empty-marker")
+}
+
+// TestVFSStatDirectPathDirNodeIdentity checks that a reprobed directory keeps
+// its node, inode and cached or virtual children.
+func TestVFSStatDirectPathDirNodeIdentity(t *testing.T) {
+	ctx := context.Background()
+	f := newDirectPathMemory(t)
+	writeDirectPathObject(t, f, "a/b/c/d/e/child", "x")
+	f.deny("", "a", "a/b", "a/b/c", "a/b/c/d")
+	vfs := newDirectPathVFS(t, ctx, f, nil)
+
+	first, err := vfs.Stat("a/b/c/d/e")
+	require.NoError(t, err)
+	dir := first.(*Dir)
+	dir.mu.RLock()
+	child := dir.items["child"]
+	dir.mu.RUnlock()
+	require.NotNil(t, child)
+
+	dir.AddVirtual("pending", 42, false)
+	dir.mu.Lock()
+	dir.read = time.Time{}
+	dir.mu.Unlock()
+
+	second, err := vfs.Stat("a/b/c/d/e")
+	require.NoError(t, err)
+	assert.Same(t, dir, second)
+	assert.Equal(t, first.Inode(), second.Inode())
+
+	dir.mu.RLock()
+	assert.Same(t, child, dir.items["child"])
+	pending := dir.items["pending"]
+	dir.mu.RUnlock()
+	assert.NotNil(t, pending, "virtual child was lost")
+}
+
+// TestVFSStatDirectPathNormalizationDuplicate checks that a duplicate
+// normalized match found by the fallback walk is reported, not hidden as a
+// missing file.
+func TestVFSStatDirectPathNormalizationDuplicate(t *testing.T) {
+	ctx := context.Background()
+	for _, warm := range []bool{true, false} {
+		t.Run(fmt.Sprintf("warm=%v", warm), func(t *testing.T) {
+			f := newDirectPathMemory(t)
+			for _, remote := range []string{"Dir/file", "dir/file"} {
+				writeDirectPathObject(t, f, remote, "x")
+			}
+			opt := vfscommon.Opt
+			opt.CaseInsensitive = true
+			vfs := newDirectPathVFS(t, ctx, f, &opt)
+			if warm {
+				_, err := vfs.ReadDir("")
+				require.NoError(t, err)
+			}
+			_, err := vfs.Stat("DIR/file")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "duplicate filename")
+		})
+	}
+}
+
+// TestVFSStatNoDirectPath checks the original walk when the feature is off.
+func TestVFSStatNoDirectPath(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []string{"unsupported", "disabled"} {
+		t.Run(test, func(t *testing.T) {
+			f := newDirectPathRun(t, test == "disabled")
+			if test == "disabled" {
+				f.features.Disable("DirectPathLookup")
+			}
+			writeDirectPathObjects(t, f)
+			vfs := newDirectPathVFS(t, ctx, f, nil)
+
+			node, err := vfs.Stat("a/b/c/d/deep")
+			require.NoError(t, err)
+			require.True(t, node.IsFile())
+			for _, dir := range []string{"", "a", "a/b", "a/b/c", "a/b/c/d"} {
+				assert.Equal(t, 1, f.calls(dir), "listing %q", dir)
+			}
+		})
+	}
 }

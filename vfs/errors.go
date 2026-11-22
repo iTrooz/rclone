@@ -32,6 +32,21 @@ var (
 	ECLOSED = os.ErrClosed
 )
 
+// errExcluded marks a lookup which failed because the filters exclude the
+// entry, rather than because it doesn't exist. It still matches ENOENT.
+var errExcluded = fmt.Errorf("%w: excluded by filter", ENOENT)
+
+// duplicateNormalizedNameError is returned when a lookup with case or
+// unicode normalization matches more than one entry.
+type duplicateNormalizedNameError struct {
+	name string
+}
+
+// Error implements the error interface
+func (e *duplicateNormalizedNameError) Error() string {
+	return fmt.Sprintf("duplicate filename %q detected with case/unicode normalization settings", e.name)
+}
+
 var errorNames = []string{
 	OK:        "Success",
 	ENOTEMPTY: "Directory not empty",

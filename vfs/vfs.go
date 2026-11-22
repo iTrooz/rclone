@@ -23,6 +23,7 @@ package vfs
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -525,6 +526,40 @@ func newInode() (inode uint64) {
 // interface.
 func (vfs *VFS) Stat(path string) (node Node, err error) {
 	path = strings.Trim(path, "/")
+	if vfs.f.Features().DirectPathLookup {
+		node, synthetic, err := vfs.statDirect(path)
+		if errors.Is(err, errExcluded) {
+			// Excluded entries look missing to callers, as they do when
+			// walking the path.
+			return nil, ENOENT
+		}
+		ci := fs.GetConfig(vfs.ctx)
+		normUnicode := !ci.NoUnicodeNormalization
+		normCase := ci.IgnoreCaseSync || vfs.Opt.CaseInsensitive
+		needsWalk := errors.Is(err, ENOENT) && synthetic && (normUnicode || normCase)
+		if !needsWalk {
+			return node, err
+		}
+		// A made up ancestor may match a differently cased or normalized
+		// entry, which only a listing can reveal.
+		fs.Debugf(nil, "Direct lookup of %q failed, retrying with ancestor listings", path)
+		walked, walkErr := vfs.statWalk(path)
+		if walkErr == nil {
+			return walked, nil
+		}
+		var duplicate *duplicateNormalizedNameError
+		if errors.As(walkErr, &duplicate) {
+			return nil, walkErr
+		}
+		// The walk failed: keep the direct answer rather than turning a
+		// missing target into an ancestor permission error.
+		return nil, err
+	}
+	return vfs.statWalk(path)
+}
+
+// statWalk finds the node at path by listing every directory on the way
+func (vfs *VFS) statWalk(path string) (node Node, err error) {
 	node = vfs.root
 	for path != "" {
 		i := strings.IndexRune(path, '/')
@@ -547,7 +582,76 @@ func (vfs *VFS) Stat(path string) (node Node, err error) {
 			return nil, err
 		}
 	}
-	return
+	return node, nil
+}
+
+// statDirect looks up a target without listing its parent's ancestors.
+// synthetic reports whether it used an unconfirmed ancestor.
+func (vfs *VFS) statDirect(targetPath string) (node Node, synthetic bool, err error) {
+	if targetPath == "" {
+		return vfs.root, false, nil
+	}
+	parentPath, leaf := path.Split(targetPath)
+	parent, synthetic, err := vfs.syntheticDir(strings.TrimSuffix(parentPath, "/"))
+	if err != nil {
+		return nil, synthetic, err
+	}
+	node, err = parent.statDirect(leaf)
+	return node, synthetic, err
+}
+
+// syntheticDir resolves dirPath from the cache, inserting hints for unknown
+// ancestors. Hints don't prove the directories exist.
+func (vfs *VFS) syntheticDir(dirPath string) (dir *Dir, synthetic bool, err error) {
+	dir = vfs.root
+	if dirPath == "" {
+		return dir, false, nil
+	}
+	includeDir := filter.GetConfig(vfs.ctx).IncludeDirectory(vfs.ctx, vfs.f)
+	for _, leaf := range strings.Split(dirPath, "/") {
+		if leaf == "" {
+			continue
+		}
+		dir.mu.RLock()
+		node, found := dir.items[leaf]
+		read := dir.read
+		_, stale := dir._age(time.Now())
+		dir.mu.RUnlock()
+		if !found && !read.IsZero() {
+			// Use the same case/unicode normalization rules as a lookup
+			// in a directory which has just been listed.
+			node, err = dir.statFromItems(leaf)
+			if err != nil && !errors.Is(err, ENOENT) {
+				return nil, synthetic, err
+			}
+			found = err == nil
+		}
+		if !found {
+			if !stale {
+				return nil, synthetic, ENOENT
+			}
+			remote := path.Join(dir.Path(), leaf)
+			include, err := includeDir(remote)
+			if err != nil {
+				return nil, synthetic, err
+			}
+			if !include {
+				return nil, synthetic, errExcluded
+			}
+			child := newDir(vfs, vfs.f, dir, fs.NewDir(remote, time.Time{}))
+			child.synthetic = true
+			node = dir.addSyntheticDir(child)
+		}
+		child, ok := node.(*Dir)
+		if !ok {
+			return nil, synthetic, ENOENT
+		}
+		child.mu.RLock()
+		synthetic = synthetic || !found || child.synthetic
+		child.mu.RUnlock()
+		dir = child
+	}
+	return dir, synthetic, nil
 }
 
 // StatParent finds the parent directory and the leaf name of a path

@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/dirtree"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/object"
@@ -38,6 +40,9 @@ type Dir struct {
 	read    time.Time         // time directory entry last read
 	items   map[string]Node   // directory entries - can be empty but not nil
 	virtual map[string]vState // virtual directory entries - may be nil
+	// synthetic marks a directory made up from an unlisted ancestor path.
+	// It is only a hint and is dropped when the directory is listed.
+	synthetic bool
 
 	modTimeMu sync.Mutex // protects the following
 	modTime   time.Time
@@ -404,6 +409,7 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
 	d.parent = newParent
 	d.entry = fsDir
 	d.path = fsDir.Remote()
+	d.synthetic = false
 	newPath := d.path
 	d.read = time.Time{}
 	d.mu.Unlock()
@@ -436,6 +442,12 @@ func name(p string) string {
 // note that we add new objects rather than updating old ones
 func (d *Dir) addObject(node Node) {
 	d.mu.Lock()
+	d.addObjectLocked(node)
+	d.mu.Unlock()
+}
+
+// addObjectLocked is addObject with the lock held
+func (d *Dir) addObjectLocked(node Node) {
 	leaf := node.Name()
 	d.items[leaf] = node
 	if d.virtual == nil {
@@ -450,7 +462,19 @@ func (d *Dir) addObject(node Node) {
 	}
 	d.virtual[leaf] = vAdd
 	fs.Debugf(d.path, "Added virtual directory entry %v: %q", vAdd, leaf)
-	d.mu.Unlock()
+}
+
+// addSyntheticDir inserts a hint without overwriting a concurrent entry.
+// It returns the node that won.
+func (d *Dir) addSyntheticDir(child *Dir) Node {
+	leaf := child.Name()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if node, found := d.items[leaf]; found {
+		return node
+	}
+	d.items[leaf] = child
+	return child
 }
 
 // AddVirtual adds a virtual object of name and size to the directory
@@ -570,8 +594,12 @@ func (d *Dir) _readDir() error {
 		entries = filteredEntries
 	}
 
-	err = d._readDirFromEntries(entries, nil, time.Time{})
-	if err != nil {
+	return d._cacheListing(entries)
+}
+
+// _cacheListing installs a flat listing. The caller must hold d.mu.
+func (d *Dir) _cacheListing(entries fs.DirEntries) error {
+	if err := d._readDirFromEntries(entries, nil, time.Time{}); err != nil {
 		return err
 	}
 
@@ -757,6 +785,7 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 			}
 			dir := node.(*Dir)
 			dir.mu.Lock()
+			dir.synthetic = false
 			dir.modTime = item.ModTime(d.vfs.ctx)
 			dir.entry = item
 			if dirTree != nil {
@@ -868,12 +897,20 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 func (d *Dir) stat(leaf string) (Node, error) {
 	d.mu.Lock()
 	err := d._readDir()
+	d.mu.Unlock()
 	if err != nil {
-		d.mu.Unlock()
 		return nil, err
 	}
+	return d.statFromItems(leaf)
+}
+
+// statFromItems finds leaf in a directory which has just been read.
+//
+// It handles metadata files and case/unicode normalization.
+func (d *Dir) statFromItems(leaf string) (Node, error) {
+	d.mu.RLock()
 	item, ok := d.items[leaf]
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
 	// Look for a metadata file
 	if !ok {
@@ -899,7 +936,7 @@ func (d *Dir) stat(leaf string) (Node, error) {
 				if ok {
 					// duplicate normalized match is an error
 					d.mu.Unlock()
-					return nil, fmt.Errorf("duplicate filename %q detected with case/unicode normalization settings", leaf)
+					return nil, &duplicateNormalizedNameError{name: leaf}
 				}
 				// found a normalized match
 				ok = true
@@ -913,6 +950,169 @@ func (d *Dir) stat(leaf string) (Node, error) {
 		return nil, ENOENT
 	}
 	return item, nil
+}
+
+// statDirect lists d first and probes leaf only if the listing fails.
+func (d *Dir) statDirect(leaf string) (Node, error) {
+	d.mu.Lock()
+	err := d._readDir()
+	d.mu.Unlock()
+	if err == nil {
+		return d.statFromItems(leaf)
+	}
+
+	// Trust pending entries, but not synthetic ancestors.
+	d.mu.RLock()
+	item, found := d.items[leaf]
+	_, virtual := d.virtual[leaf]
+	d.mu.RUnlock()
+	if found && virtual {
+		return item, nil
+	}
+
+	fs.Debugf(d, "Listing failed, looking up %q directly: %v", leaf, err)
+	node, probeErr := d.statProbe(leaf)
+	if probeErr == nil || errors.Is(probeErr, errExcluded) {
+		return node, probeErr
+	}
+	// An unsuccessful probe doesn't establish absence.
+	return nil, err
+}
+
+// statProbe looks up leaf without listing d and caches the result in d.
+//
+// It returns errExcluded if the entry is excluded by the filters.
+func (d *Dir) statProbe(leaf string) (Node, error) {
+	d.mu.RLock()
+	dPath := d.path
+	d.mu.RUnlock()
+	remote := path.Join(dPath, leaf)
+	fi := filter.GetConfig(d.vfs.ctx)
+
+	// Even excluded children prove the directory exists, but only cache
+	// the listing when no filters are active.
+	entries, listErr := list.DirSorted(d.vfs.ctx, d.f, true, remote)
+	if listErr == nil && len(entries) > 0 {
+		if !fi.InActive() {
+			entries = nil
+		}
+		return d.probedDir(dPath, leaf, remote, entries)
+	}
+
+	// An empty listing may only mean the prefix doesn't exist, so ask for
+	// an object. A directory is proved either by a non-empty listing
+	// above or by the object lookup reporting one.
+	node, objErr := d.objectNode(dPath, leaf, remote)
+	switch {
+	case objErr == nil:
+		return node, nil
+	case errors.Is(objErr, errExcluded):
+		return nil, errExcluded
+	case errors.Is(objErr, fs.ErrorIsDir):
+		include, err := fi.IncludeDirectory(d.vfs.ctx, d.f)(remote)
+		if err != nil {
+			return nil, err
+		}
+		if !include {
+			return nil, errExcluded
+		}
+		return d.newProbedDir(remote, nil)
+	}
+
+	// With --links a link is stored under the link suffix, so its visible
+	// name has no object of its own to find.
+	if d.vfs.Opt.Links {
+		node, linkErr := d.objectNode(dPath, leaf, remote+fs.LinkSuffix)
+		if linkErr == nil {
+			return node, nil
+		}
+		if errors.Is(linkErr, errExcluded) {
+			return nil, errExcluded
+		}
+	}
+
+	return nil, objErr
+}
+
+// probedDir returns the directory at remote, checking the object
+// precedence and filters first.
+//
+// entries is the filtered listing of remote if one is available.
+func (d *Dir) probedDir(dPath, leaf, remote string, entries fs.DirEntries) (Node, error) {
+	include, err := filter.GetConfig(d.vfs.ctx).IncludeDirectory(d.vfs.ctx, d.f)(remote)
+	if err != nil {
+		return nil, err
+	}
+	if !include {
+		return nil, errExcluded
+	}
+	// An object with the same name replaces the directory in a listing,
+	// so it takes precedence here too.
+	if node, err := d.objectNode(dPath, leaf, remote); err == nil {
+		return node, nil
+	}
+	if d.vfs.Opt.Links {
+		if node, err := d.objectNode(dPath, leaf, remote+fs.LinkSuffix); err == nil {
+			return node, nil
+		}
+	}
+	return d.newProbedDir(remote, entries)
+}
+
+// newFileNode returns a file node for o, reusing any node already cached
+// at leaf so that its inode and open handles stay stable.
+func (d *Dir) newFileNode(dPath, leaf string, o fs.Object) Node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if file, ok := d.items[leaf].(*File); ok {
+		file.setObjectNoUpdate(o)
+		return file
+	}
+	node := newFile(d, dPath, o, leaf)
+	d.addObjectLocked(node)
+	return node
+}
+
+// objectNode returns a file node for the object at remote, or errExcluded if
+// the filters exclude it.
+//
+// Any other error comes from looking up the object.
+func (d *Dir) objectNode(dPath, leaf, remote string) (Node, error) {
+	o, err := d.f.NewObject(d.vfs.ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	if !filter.GetConfig(d.vfs.ctx).IncludeObject(d.vfs.ctx, o) {
+		return nil, errExcluded
+	}
+	return d.newFileNode(dPath, leaf, o), nil
+}
+
+// newProbedDir makes or refreshes a directory node from a listing which
+// didn't include its parent and adds it to d.
+//
+// entries may be nil when the directory was proved by an object lookup or a
+// raw listing. An existing node is reused so its inode, open handles and
+// virtual children stay stable.
+func (d *Dir) newProbedDir(remote string, entries fs.DirEntries) (Node, error) {
+	leaf := path.Base(remote)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	dir, ok := d.items[leaf].(*Dir)
+	if !ok {
+		dir = newDir(d.vfs, d.f, d, fs.NewDir(remote, time.Time{}))
+	}
+	dir.mu.Lock()
+	defer dir.mu.Unlock()
+	if entries != nil {
+		if err := dir._cacheListing(entries); err != nil {
+			return nil, err
+		}
+	}
+	dir.synthetic = false
+	d.items[leaf] = dir
+	d._deleteVirtual(leaf)
+	return dir, nil
 }
 
 // Check to see if a directory is empty

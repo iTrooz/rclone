@@ -723,3 +723,89 @@ func testPathTraversal(t *testing.T, baseURL string) {
 		fstest.NewItem("served-root/dir/inside-dir.txt", "INSIDE DIR", modTime),
 	}, []string{"served-root", "served-root/dir"}, fs.GetModifyWindow(ctx, outside))
 }
+
+// deniedParentFs denies listing the root of the wrapped Fs, as an object
+// store policy does for a prefix whose parent is out of scope.
+type deniedParentFs struct {
+	fs.Fs
+	features *fs.Features
+}
+
+// Features returns the features with direct path lookup advertised
+func (f deniedParentFs) Features() *fs.Features {
+	return f.features
+}
+
+// List denies the root and delegates the rest
+func (f deniedParentFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if dir == "" {
+		return nil, fs.ErrorPermissionDenied
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+// TestWebDavDeniedParent checks that a directory whose parent can't be
+// listed is still listed and read over WebDAV.
+func TestWebDavDeniedParent(t *testing.T) {
+	ctx := context.Background()
+	bucket := ":memory:webdav-denied-parent"
+	modTime := fstest.Time("2001-02-03T04:05:06.499999999Z")
+	const contents = "note contents"
+
+	f, err := fs.NewFs(ctx, bucket)
+	require.NoError(t, err)
+	_, err = operations.Rcat(ctx, f, "notes/2026/Joplin/note.md", io.NopCloser(strings.NewReader(contents)), modTime, nil)
+	require.NoError(t, err)
+
+	features := *f.Features()
+	features.DirectPathLookup = true
+
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{"localhost:0"}
+	w, err := newWebDAV(ctx, deniedParentFs{Fs: f, features: &features}, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	// The requests are made directly to the router, but the server
+	// must be serving for Shutdown to close its listener.
+	w.server.Serve()
+	defer func() {
+		assert.NoError(t, w.Shutdown())
+	}()
+	router := w.server.Router()
+
+	// do makes a PROPFIND or GET request for urlPath
+	do := func(method, urlPath string) *httptest.ResponseRecorder {
+		const propfind = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`
+		body := ""
+		if method == "PROPFIND" {
+			body = propfind
+		}
+		req := httptest.NewRequest(method, urlPath, strings.NewReader(body))
+		if method == "PROPFIND" {
+			req.Header.Set("Depth", "1")
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// The parent directory can't be listed. x/net/webdav returns a partial
+	// multistatus for the root collection and appends the ReadDir error,
+	// but no children are leaked.
+	rec := do("PROPFIND", "/")
+	require.Equal(t, http.StatusMultiStatus, rec.Code, rec.Body.String())
+	body := rec.Body.String()
+	assert.Contains(t, body, "<D:href>/</D:href>")
+	assert.Contains(t, body, "Internal Server Error")
+	assert.NotContains(t, body, "notes")
+
+	// The permitted directory can be listed
+	rec = do("PROPFIND", "/notes/2026/Joplin/")
+	require.Equal(t, http.StatusMultiStatus, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "Joplin/")
+	assert.Contains(t, rec.Body.String(), "note.md")
+
+	// and its file read
+	rec = do("GET", "/notes/2026/Joplin/note.md")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, contents, rec.Body.String())
+}
